@@ -1,20 +1,136 @@
 openapi: 3.0.3
 info:
   title: Ktor Tasks API
-  description: Простой REST API для управления списком задач (хранилище в памяти).
-  version: 1.0.0
+  description: |
+    REST API для управления задачами: PostgreSQL, JWT-авторизация, роли `admin` / `user`, WebSocket-чат и оповещения.
+
+    **Как авторизоваться в Swagger UI:** выполните `POST /auth/login` (по умолчанию `admin` / `admin123`)
+    или `POST /auth/register`, скопируйте `token` из ответа, нажмите **Authorize** и вставьте токен.
+
+    **Роли:**
+    - `user` — видит и меняет только свои задачи, пишет в чат, получает оповещения о своих задачах;
+    - `admin` — видит и меняет все задачи, управляет пользователями, делает рассылки, получает оповещения обо всех задачах.
+
+    **WebSocket** (OpenAPI не описывает WebSocket, поэтому только текстом). Токен передаётся в query-параметре `token`,
+    потому что браузерный WebSocket не умеет отправлять свои заголовки:
+    - `ws://localhost:8080/ws/chat?token=JWT` — чат. Клиент шлёт обычный текст, сервер рассылает всем
+      `{"type":"message","id":1,"username":"alice","text":"Привет","sentAt":"..."}`;
+      системные события: `{"type":"system","text":"alice вошёл в чат","sentAt":"..."}`, ошибки — `{"type":"error",...}`.
+    - `ws://localhost:8080/ws/notifications?token=JWT` — оповещения от сервера:
+      `{"type":"task_created","message":"...","task":{...},"sentAt":"..."}`, а также `task_updated`, `task_deleted`,
+      `broadcast` (рассылка администратора) и `connected` (сразу после подключения).
+
+    Без токена или с неверным токеном handshake завершается кодом 401.
+
+    Демо-страница с чатом и оповещениями: `/`.
+  version: 2.0.0
 servers:
-  - url: http://localhost:8080
+  - url: /
 tags:
+  - name: auth
+    description: Регистрация и вход
   - name: tasks
-    description: Операции с задачами
+    description: Задачи (user — свои, admin — все)
+  - name: admin
+    description: Только для роли admin
+  - name: chat
+    description: История чата (сами сообщения идут через WebSocket /ws/chat)
+  - name: system
+    description: Служебные маршруты
+
+security:
+  - bearerAuth: []
 
 paths:
+  /health:
+    get:
+      tags: [system]
+      summary: Проверка, что сервер жив
+      security: []
+      responses:
+        '200':
+          description: Сервер работает
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: ok
+
+  /auth/register:
+    post:
+      tags: [auth]
+      summary: Регистрация (всегда роль user)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Credentials'
+      responses:
+        '201':
+          description: Пользователь создан, в ответе JWT
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /auth/login:
+    post:
+      tags: [auth]
+      summary: Вход, получение JWT
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Credentials'
+            example:
+              username: admin
+              password: admin123
+      responses:
+        '200':
+          description: Успешный вход
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /auth/me:
+    get:
+      tags: [auth]
+      summary: Текущий пользователь
+      responses:
+        '200':
+          description: Данные пользователя из токена
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
   /tasks:
     get:
       tags: [tasks]
       summary: Список задач
-      description: Возвращает задачи, отсортированные по id. Можно отфильтровать по статусу и ограничить количество.
+      description: user получает свои задачи, admin — задачи всех пользователей. Сортировка по id.
       parameters:
         - name: done
           in: query
@@ -25,7 +141,7 @@ paths:
         - name: limit
           in: query
           required: false
-          description: Максимальное количество задач в ответе (положительное число)
+          description: Максимальное количество задач (положительное число)
           schema:
             type: integer
             minimum: 1
@@ -40,12 +156,14 @@ paths:
                   $ref: '#/components/schemas/Task'
         '400':
           $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
         '500':
           $ref: '#/components/responses/InternalError'
     post:
       tags: [tasks]
       summary: Создать задачу
-      description: id назначает сервер. Поле done необязательно (по умолчанию false).
+      description: Владелец — текущий пользователь. Владелец и админы получают оповещение `task_created`.
       requestBody:
         required: true
         content:
@@ -61,17 +179,16 @@ paths:
                 $ref: '#/components/schemas/Task'
         '400':
           $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         '500':
           $ref: '#/components/responses/InternalError'
 
   /tasks/{id}:
     parameters:
-      - name: id
-        in: path
-        required: true
-        description: Идентификатор задачи
-        schema:
-          type: integer
+      - $ref: '#/components/parameters/Id'
     get:
       tags: [tasks]
       summary: Задача по id
@@ -84,6 +201,36 @@ paths:
                 $ref: '#/components/schemas/Task'
         '400':
           $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    put:
+      tags: [tasks]
+      summary: Изменить задачу
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NewTask'
+      responses:
+        '200':
+          description: Изменённая задача
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
         '500':
@@ -93,19 +240,173 @@ paths:
       summary: Удалить задачу
       responses:
         '204':
-          description: Задача удалена, тело ответа пустое
+          description: Задача удалена, тело пустое
         '400':
           $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
         '500':
           $ref: '#/components/responses/InternalError'
 
+  /users:
+    get:
+      tags: [admin]
+      summary: Все пользователи (admin)
+      responses:
+        '200':
+          description: Список пользователей
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/User'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /users/{id}/role:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    patch:
+      tags: [admin]
+      summary: Назначить роль (admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoleRequest'
+      responses:
+        '200':
+          description: Пользователь с новой ролью
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /users/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    delete:
+      tags: [admin]
+      summary: Удалить пользователя и его задачи (admin)
+      responses:
+        '204':
+          description: Пользователь удалён
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /notifications:
+    post:
+      tags: [admin]
+      summary: Рассылка оповещения всем подключённым к /ws/notifications (admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BroadcastRequest'
+      responses:
+        '202':
+          description: Рассылка отправлена
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: sent
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /chat/messages:
+    get:
+      tags: [chat]
+      summary: Последние сообщения чата
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          description: Сколько последних сообщений вернуть (по умолчанию 50, максимум 200)
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+      responses:
+        '200':
+          description: Сообщения в хронологическом порядке
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ChatMessage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /chat/online:
+    get:
+      tags: [chat]
+      summary: Кто сейчас подключён к чату
+      responses:
+        '200':
+          description: Имена пользователей
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
 components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  parameters:
+    Id:
+      name: id
+      in: path
+      required: true
+      description: Числовой идентификатор
+      schema:
+        type: integer
+
   schemas:
     Task:
       type: object
-      required: [id, title, done]
+      required: [id, title, done, ownerId]
       properties:
         id:
           type: integer
@@ -116,6 +417,9 @@ components:
         done:
           type: boolean
           example: false
+        ownerId:
+          type: integer
+          example: 2
     NewTask:
       type: object
       required: [title]
@@ -123,10 +427,73 @@ components:
         title:
           type: string
           minLength: 1
+          maxLength: 200
           example: Купить молоко
         done:
           type: boolean
           default: false
+    User:
+      type: object
+      required: [id, username, role]
+      properties:
+        id:
+          type: integer
+          example: 2
+        username:
+          type: string
+          example: alice
+        role:
+          $ref: '#/components/schemas/Role'
+    Role:
+      type: string
+      enum: [admin, user]
+    Credentials:
+      type: object
+      required: [username, password]
+      properties:
+        username:
+          type: string
+          pattern: '^[A-Za-z0-9_]{3,50}$'
+          example: alice
+        password:
+          type: string
+          minLength: 6
+          example: secret123
+    AuthResponse:
+      type: object
+      required: [token, user]
+      properties:
+        token:
+          type: string
+          description: JWT, действует 24 часа
+        user:
+          $ref: '#/components/schemas/User'
+    RoleRequest:
+      type: object
+      required: [role]
+      properties:
+        role:
+          $ref: '#/components/schemas/Role'
+    BroadcastRequest:
+      type: object
+      required: [message]
+      properties:
+        message:
+          type: string
+          example: Сервер перезапустится через 5 минут
+    ChatMessage:
+      type: object
+      required: [id, username, text, sentAt]
+      properties:
+        id:
+          type: integer
+        username:
+          type: string
+        text:
+          type: string
+        sentAt:
+          type: string
+          format: date-time
     ErrorResponse:
       type: object
       required: [error]
@@ -137,21 +504,51 @@ components:
 
   responses:
     BadRequest:
-      description: Некорректный запрос (неверный id, done, limit, невалидный JSON или пустой title)
+      description: Некорректный запрос (неверный id/done/limit, невалидный JSON, пустой title и т.п.)
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
           example:
             error: id должен быть числом
+    Unauthorized:
+      description: Нет токена, токен неверный/просрочен или неверный логин/пароль
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error: Требуется действительный JWT-токен
+    Forbidden:
+      description: Недостаточно прав (чужая задача или нужна роль admin)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error: Доступно только для роли admin
     NotFound:
-      description: Задача не найдена
+      description: Не найдено
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
           example:
             error: Задача 999 не найдена
+    Conflict:
+      description: Пользователь с таким именем уже существует
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error: Пользователь alice уже существует
+    UnsupportedMediaType:
+      description: Тело отправлено без Content-Type application/json
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
     InternalError:
       description: Внутренняя ошибка сервера
       content:
