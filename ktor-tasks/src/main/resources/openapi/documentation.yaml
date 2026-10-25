@@ -1,0 +1,162 @@
+openapi: 3.0.3
+info:
+  title: Ktor Tasks API
+  description: Простой REST API для управления списком задач (хранилище в памяти).
+  version: 1.0.0
+servers:
+  - url: http://localhost:8080
+tags:
+  - name: tasks
+    description: Операции с задачами
+
+paths:
+  /tasks:
+    get:
+      tags: [tasks]
+      summary: Список задач
+      description: Возвращает задачи, отсортированные по id. Можно отфильтровать по статусу и ограничить количество.
+      parameters:
+        - name: done
+          in: query
+          required: false
+          description: Фильтр по статусу (true или false)
+          schema:
+            type: boolean
+        - name: limit
+          in: query
+          required: false
+          description: Максимальное количество задач в ответе (положительное число)
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        '200':
+          description: Список задач
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Task'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    post:
+      tags: [tasks]
+      summary: Создать задачу
+      description: id назначает сервер. Поле done необязательно (по умолчанию false).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NewTask'
+      responses:
+        '201':
+          description: Задача создана
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /tasks/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Идентификатор задачи
+        schema:
+          type: integer
+    get:
+      tags: [tasks]
+      summary: Задача по id
+      responses:
+        '200':
+          description: Найденная задача
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    delete:
+      tags: [tasks]
+      summary: Удалить задачу
+      responses:
+        '204':
+          description: Задача удалена, тело ответа пустое
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+components:
+  schemas:
+    Task:
+      type: object
+      required: [id, title, done]
+      properties:
+        id:
+          type: integer
+          example: 1
+        title:
+          type: string
+          example: Выучить Ktor
+        done:
+          type: boolean
+          example: false
+    NewTask:
+      type: object
+      required: [title]
+      properties:
+        title:
+          type: string
+          minLength: 1
+          example: Купить молоко
+        done:
+          type: boolean
+          default: false
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          example: Задача 999 не найдена
+
+  responses:
+    BadRequest:
+      description: Некорректный запрос (неверный id, done, limit, невалидный JSON или пустой title)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error: id должен быть числом
+    NotFound:
+      description: Задача не найдена
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error: Задача 999 не найдена
+    InternalError:
+      description: Внутренняя ошибка сервера
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error: Внутренняя ошибка сервера
